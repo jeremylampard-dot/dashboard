@@ -70,17 +70,17 @@ st.markdown("""
         box-shadow: 0 20px 40px rgba(156, 39, 176, 0.3) !important;
     }
     
-    div[data-baseweb="tab-list"] { gap: 15px; padding-top: 20px !important; padding-bottom: 25px !important; }
+    div[data-baseweb="tab-list"] { gap: 12px; padding-top: 20px !important; padding-bottom: 25px !important; flex-wrap: wrap; }
     button[data-baseweb="tab"] {
         background: rgba(45, 48, 58, 0.4) !important;
         backdrop-filter: blur(10px) !important;
         -webkit-backdrop-filter: blur(10px) !important;
         border: 1px solid rgba(255, 255, 255, 0.1) !important;
         border-radius: 15px !important;
-        padding: 12px 25px !important;
+        padding: 12px 22px !important;
         font-family: 'Outfit', sans-serif !important;
         font-weight: 700 !important;
-        font-size: 1.1rem !important;
+        font-size: 1.05rem !important;
         color: #a0a5b5 !important;
         transition: all 0.3s ease !important;
     }
@@ -173,7 +173,7 @@ def prepare_analytics_df(raw_df):
     max_gap = min(1.0, max(0.5, median_dt * 3))
     t_df['dt_hours'] = dt.where((dt > 0) & (dt <= max_gap), median_dt).fillna(median_dt)
 
-    t_df['IsOccupied'] = t_df['People'].fillna(0) > 0
+    t_df['IsOccupied'] = (t_df['People'].fillna(0) > 0) | (t_df['Status'] == 'in use')
     t_df['DayOfWeek'] = t_df['Timestamp'].dt.dayofweek
     t_df['DayName'] = t_df['Timestamp'].dt.day_name()
     t_df['Hour'] = t_df['Timestamp'].dt.hour
@@ -482,10 +482,11 @@ def render_main_dashboard():
     df = global_df
     
     if not df.empty:
-        tab1, tab2, tab3, tab4 = st.tabs([
+        tab1, tab2, tab3, tab4, tab5 = st.tabs([
             "🌐 FLEET OVERVIEW",
             "🔍 ROOM DEEP DIVE",
             "📈 6-MONTH TRENDS",
+            "⚡ ENERGY & SAVINGS",
             "🤖 AI ASSISTANT"
         ])
 
@@ -614,7 +615,8 @@ def render_main_dashboard():
                 timeframe = st.selectbox(
                     "ANALYSIS WINDOW:",
                     ["All Available History", "Last 6 Months", "Last 3 Months", "Last 30 Days"],
-                    index=0
+                    index=0,
+                    key="trends_timeframe"
                 )
             with tf_col2:
                 lux_threshold = st.slider("LIGHTS-ON THRESHOLD (LUX):", min_value=10, max_value=200, value=50, step=10)
@@ -830,8 +832,143 @@ def render_main_dashboard():
             else:
                 st.warning("No data available for the selected analysis window.")
 
-        # --- TAB 4: AI ASSISTANT ---
+        # --- TAB 4: ENERGY & STANDBY COST SAVINGS (8 AM - 6 PM) ---
         with tab4:
+            st.markdown("### ⚡ NEAT AUTO-STANDBY ENERGY & COST SAVINGS (8 AM – 6 PM)")
+            st.caption("Compares an 'Always-On' 8 AM – 6 PM workday against Neat's automatic standby mode during unoccupied periods, priced at UK commercial electricity rates.")
+
+            e_df = prepare_analytics_df(df)
+
+            # Presets grounded in Neat hardware specs + typical commercial displays
+            DEVICE_PRESETS = {
+                "Neat Board 65 / Board Pro (All-in-One)": (150, 8),
+                "Neat Bar Gen 2 + Pad + 65\" Display": (135, 10),
+                "Neat Board 50 (All-in-One)": (100, 8),
+                "Neat Bar Gen 2 + Pad (No Display)": (18, 9),
+                "Neat Frame (Personal / Booth)": (25, 8),
+            }
+
+            ec1, ec2, ec3 = st.columns([1.4, 1.4, 1.2])
+            with ec1:
+                energy_window = st.selectbox(
+                    "ANALYSIS WINDOW:",
+                    ["All Available History", "Last 6 Months", "Last 3 Months", "Last 30 Days"],
+                    index=0,
+                    key="energy_timeframe"
+                )
+            with ec2:
+                preset_choice = st.selectbox("ROOM HARDWARE PROFILE:", list(DEVICE_PRESETS.keys()), index=1)
+                def_active_w, def_standby_w = DEVICE_PRESETS[preset_choice]
+            with ec3:
+                uk_rate_gbp = st.slider("UK ELECTRICITY RATE (£ / kWh):", min_value=0.15, max_value=0.45, value=0.28, step=0.01, format="£%.2f")
+
+            ec4, ec5 = st.columns(2)
+            with ec4:
+                active_watts = st.slider("ACTIVE POWER PER ROOM (WATTS):", min_value=10, max_value=300, value=def_active_w, step=5)
+            with ec5:
+                standby_watts = st.slider("STANDBY POWER PER ROOM (WATTS):", min_value=1, max_value=50, value=def_standby_w, step=1)
+
+            max_ts_e = e_df['Timestamp'].max()
+            if energy_window == "Last 6 Months":
+                e_df = e_df[e_df['Timestamp'] >= max_ts_e - pd.Timedelta(days=180)]
+            elif energy_window == "Last 3 Months":
+                e_df = e_df[e_df['Timestamp'] >= max_ts_e - pd.Timedelta(days=90)]
+            elif energy_window == "Last 30 Days":
+                e_df = e_df[e_df['Timestamp'] >= max_ts_e - pd.Timedelta(days=30)]
+
+            # Filter strictly to 8 AM - 6 PM (Mon-Fri)
+            workday_df = e_df[e_df['IsCoreHours']].copy()
+
+            if not workday_df.empty:
+                # Per-room calculations
+                room_energy = workday_df.groupby('Room').apply(
+                    lambda g: pd.Series({
+                        'Total_Hrs': g['dt_hours'].sum(),
+                        'Active_Hrs': g.loc[g['IsOccupied'], 'dt_hours'].sum(),
+                        'Standby_Hrs': g.loc[~g['IsOccupied'], 'dt_hours'].sum()
+                    })
+                ).reset_index()
+
+                room_energy['Baseline_kWh'] = (room_energy['Total_Hrs'] * active_watts) / 1000.0
+                room_energy['Actual_kWh'] = ((room_energy['Active_Hrs'] * active_watts) + (room_energy['Standby_Hrs'] * standby_watts)) / 1000.0
+                room_energy['Saved_kWh'] = (room_energy['Baseline_kWh'] - room_energy['Actual_kWh']).clip(lower=0)
+
+                room_energy['Baseline_GBP'] = room_energy['Baseline_kWh'] * uk_rate_gbp
+                room_energy['Actual_GBP'] = room_energy['Actual_kWh'] * uk_rate_gbp
+                room_energy['Saved_GBP'] = room_energy['Saved_kWh'] * uk_rate_gbp
+
+                total_baseline_kwh = room_energy['Baseline_kWh'].sum()
+                total_actual_kwh = room_energy['Actual_kWh'].sum()
+                total_saved_kwh = room_energy['Saved_kWh'].sum()
+
+                total_actual_gbp = room_energy['Actual_GBP'].sum()
+                total_saved_gbp = room_energy['Saved_GBP'].sum()
+                savings_pct = (total_saved_kwh / total_baseline_kwh * 100) if total_baseline_kwh > 0 else 0.0
+
+                # Estimate annualized £ savings based on distinct workdays in window
+                distinct_days = max(1, workday_df['Timestamp'].dt.date.nunique())
+                annual_saved_gbp = (total_saved_gbp / distinct_days) * 260.0
+                co2_saved_kg = total_saved_kwh * 0.20  # ~0.20 kg CO2e/kWh UK grid factor
+
+                # Top KPI Cards
+                ek1, ek2, ek3, ek4 = st.columns(4)
+                ek1.markdown(render_smart_card("STANDBY SAVINGS (£)", f"£{total_saved_gbp:,.2f}", "#00e676"), unsafe_allow_html=True)
+                ek2.markdown(render_smart_card("ENERGY SAVED (kWh)", f"{total_saved_kwh:,.1f} kWh", "#00e5ff"), unsafe_allow_html=True)
+                ek3.markdown(render_smart_card("ACTUAL COST (8A–6P)", f"£{total_actual_gbp:,.2f}", "#b388ff"), unsafe_allow_html=True)
+                ek4.markdown(render_smart_card("ANNUALIZED SAVINGS", f"£{annual_saved_gbp:,.0f}/yr", "#ffca28"), unsafe_allow_html=True)
+
+                # Animated Donut + Room Breakdown Chart
+                ed1, ed2 = st.columns([1, 1.4])
+                with ed1:
+                    render_animated_donut(
+                        title="8 AM – 6 PM Energy Split (kWh)",
+                        labels=["Saved via Auto-Standby", "Actual Energy Used"],
+                        values=[round(total_saved_kwh, 1), round(total_actual_kwh, 1)],
+                        colors=["#00e676", "#7c4dff"],
+                        center_value=f"{savings_pct:.0f}%",
+                        center_label="Energy Saved",
+                        chart_id="energy_savings_donut",
+                        height=340
+                    )
+                with ed2:
+                    st.markdown("#### 💷 STANDBY SAVINGS VS. ACTUAL COST BY ROOM (£)")
+                    st.caption(f"Based on {distinct_days} logged workdays (8 AM – 6 PM) at £{uk_rate_gbp:.2f}/kWh · Est. CO₂ avoided: **{co2_saved_kg:.1f} kg**")
+                    melt_energy = room_energy.melt(
+                        id_vars=['Room'],
+                        value_vars=['Actual_GBP', 'Saved_GBP'],
+                        var_name='Metric',
+                        value_name='GBP'
+                    )
+                    melt_energy['Metric'] = melt_energy['Metric'].map({
+                        'Actual_GBP': 'Actual Cost (£)',
+                        'Saved_GBP': 'Saved by Standby (£)'
+                    })
+                    e_bar = alt.Chart(melt_energy).mark_bar(cornerRadiusTopRight=6, cornerRadiusBottomRight=6).encode(
+                        y=alt.Y('Room:O', sort='-x', title='', axis=alt.Axis(labelColor='#f0f2f6')),
+                        x=alt.X('GBP:Q', title='Cost / Savings (£)', axis=alt.Axis(gridColor='rgba(255,255,255,0.05)', labelColor='#a0a5b5')),
+                        color=alt.Color(
+                            'Metric:N',
+                            scale=alt.Scale(domain=['Actual Cost (£)', 'Saved by Standby (£)'], range=['#7c4dff', '#00e676']),
+                            legend=alt.Legend(orient='bottom', labelColor='#f0f2f6', title='')
+                        ),
+                        tooltip=['Room', 'Metric', alt.Tooltip('GBP:Q', format=',.2f', title='£')]
+                    ).properties(height=280).configure_view(strokeWidth=0).configure_axis(domain=False)
+                    st.altair_chart(e_bar, use_container_width=True)
+
+                st.divider()
+                st.markdown("#### 📋 ROOM-BY-ROOM ENERGY & COST LEDGER (8 AM – 6 PM)")
+                display_ledger = room_energy[['Room', 'Active_Hrs', 'Standby_Hrs', 'Actual_kWh', 'Saved_kWh', 'Actual_GBP', 'Saved_GBP']].copy()
+                display_ledger.columns = ['Room', 'Active Hrs', 'Standby Hrs', 'Actual kWh', 'Saved kWh', 'Actual Cost (£)', 'Saved (£)']
+                for c in ['Active Hrs', 'Standby Hrs', 'Actual kWh', 'Saved kWh']:
+                    display_ledger[c] = display_ledger[c].round(1)
+                for c in ['Actual Cost (£)', 'Saved (£)']:
+                    display_ledger[c] = display_ledger[c].round(2)
+                st.dataframe(display_ledger, use_container_width=True, hide_index=True)
+            else:
+                st.warning("No 8 AM – 6 PM weekday data found in this analysis window.")
+
+        # --- TAB 5: AI ASSISTANT ---
+        with tab5:
             st.markdown("### 💬 Chat with the Showroom")
             st.caption("Ask me about room utilization, air quality, or live availability.")
             
