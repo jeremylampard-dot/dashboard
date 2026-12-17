@@ -832,23 +832,24 @@ def render_main_dashboard():
             else:
                 st.warning("No data available for the selected analysis window.")
 
-        # --- TAB 4: ENERGY & STANDBY COST SAVINGS (8 AM - 6 PM) ---
+        # --- TAB 4: WHOLE SHOWROOM ENERGY & CARBON SAVINGS (8 AM - 6 PM) ---
         with tab4:
-            st.markdown("### ⚡ NEAT AUTO-STANDBY ENERGY & COST SAVINGS (8 AM – 6 PM)")
-            st.caption("Compares an 'Always-On' 8 AM – 6 PM workday against Neat's automatic standby mode during unoccupied periods, priced at UK commercial electricity rates.")
+            st.markdown("### ⚡ WHOLE SHOWROOM ENERGY & COST SAVINGS (8 AM – 6 PM)")
+            st.caption("Master rollup across all Neat devices in the showroom — comparing an Always-On 8 AM – 6 PM workday against Neat Auto-Standby at UK commercial electricity rates.")
 
             e_df = prepare_analytics_df(df)
 
-            # Presets grounded in Neat hardware specs + typical commercial displays
-            DEVICE_PRESETS = {
-                "Neat Board 65 / Board Pro (All-in-One)": (150, 8),
+            # Neat Device Power Profiles: (Active Watts, Standby Watts)
+            DEVICE_PROFILES = {
+                "Neat Board Pro / Board 65": (150, 8),
+                "Neat Bar Pro + Pad + Dual 65\"": (210, 12),
                 "Neat Bar Gen 2 + Pad + 65\" Display": (135, 10),
-                "Neat Board 50 (All-in-One)": (100, 8),
-                "Neat Bar Gen 2 + Pad (No Display)": (18, 9),
-                "Neat Frame (Personal / Booth)": (25, 8),
+                "Neat Board 50": (100, 8),
+                "Neat Frame (Booth / Focus)": (25, 8),
+                "Neat Bar Gen 2 + Pad (Bar Only)": (18, 9),
             }
 
-            ec1, ec2, ec3 = st.columns([1.4, 1.4, 1.2])
+            ec1, ec2 = st.columns([1.5, 1.5])
             with ec1:
                 energy_window = st.selectbox(
                     "ANALYSIS WINDOW:",
@@ -857,16 +858,24 @@ def render_main_dashboard():
                     key="energy_timeframe"
                 )
             with ec2:
-                preset_choice = st.selectbox("ROOM HARDWARE PROFILE:", list(DEVICE_PRESETS.keys()), index=1)
-                def_active_w, def_standby_w = DEVICE_PRESETS[preset_choice]
-            with ec3:
                 uk_rate_gbp = st.slider("UK ELECTRICITY RATE (£ / kWh):", min_value=0.15, max_value=0.45, value=0.28, step=0.01, format="£%.2f")
 
-            ec4, ec5 = st.columns(2)
-            with ec4:
-                active_watts = st.slider("ACTIVE POWER PER ROOM (WATTS):", min_value=10, max_value=300, value=def_active_w, step=5)
-            with ec5:
-                standby_watts = st.slider("STANDBY POWER PER ROOM (WATTS):", min_value=1, max_value=50, value=def_standby_w, step=1)
+            # Optional per-room hardware mapping (rolls up into Whole Showroom Master View)
+            all_e_rooms = sorted(e_df['Room'].unique().tolist())
+            room_profile_map = {}
+            with st.expander("⚙️ Showroom Fleet Hardware Map (Customize Device per Room)", expanded=False):
+                st.caption("Assign each showroom space its Neat device profile to fine-tune the Whole Showroom master calculation.")
+                p_keys = list(DEVICE_PROFILES.keys())
+                cols_hw = st.columns(3)
+                for idx, rm in enumerate(all_e_rooms):
+                    # Smart default based on room name
+                    rm_low = rm.lower()
+                    if "board" in rm_low: def_idx = 0
+                    elif "booth" in rm_low or "frame" in rm_low: def_idx = 4
+                    elif "huddle" in rm_low: def_idx = 3
+                    else: def_idx = 2
+                    with cols_hw[idx % 3]:
+                        room_profile_map[rm] = st.selectbox(f"{rm}:", p_keys, index=def_idx, key=f"hw_map_{rm}")
 
             max_ts_e = e_df['Timestamp'].max()
             if energy_window == "Last 6 Months":
@@ -880,7 +889,7 @@ def render_main_dashboard():
             workday_df = e_df[e_df['IsCoreHours']].copy()
 
             if not workday_df.empty:
-                # Per-room calculations
+                # Calculate per room using each room's assigned Neat hardware profile, then roll up
                 room_energy = workday_df.groupby('Room').apply(
                     lambda g: pd.Series({
                         'Total_Hrs': g['dt_hours'].sum(),
@@ -889,39 +898,75 @@ def render_main_dashboard():
                     })
                 ).reset_index()
 
-                room_energy['Baseline_kWh'] = (room_energy['Total_Hrs'] * active_watts) / 1000.0
-                room_energy['Actual_kWh'] = ((room_energy['Active_Hrs'] * active_watts) + (room_energy['Standby_Hrs'] * standby_watts)) / 1000.0
+                room_energy['Hardware'] = room_energy['Room'].map(room_profile_map)
+                room_energy['Active_W'] = room_energy['Hardware'].map(lambda h: DEVICE_PROFILES[h][0])
+                room_energy['Standby_W'] = room_energy['Hardware'].map(lambda h: DEVICE_PROFILES[h][1])
+
+                room_energy['Baseline_kWh'] = (room_energy['Total_Hrs'] * room_energy['Active_W']) / 1000.0
+                room_energy['Actual_kWh'] = ((room_energy['Active_Hrs'] * room_energy['Active_W']) + (room_energy['Standby_Hrs'] * room_energy['Standby_W'])) / 1000.0
                 room_energy['Saved_kWh'] = (room_energy['Baseline_kWh'] - room_energy['Actual_kWh']).clip(lower=0)
 
-                room_energy['Baseline_GBP'] = room_energy['Baseline_kWh'] * uk_rate_gbp
                 room_energy['Actual_GBP'] = room_energy['Actual_kWh'] * uk_rate_gbp
                 room_energy['Saved_GBP'] = room_energy['Saved_kWh'] * uk_rate_gbp
 
+                # WHOLE SHOWROOM MASTER TOTALS
                 total_baseline_kwh = room_energy['Baseline_kWh'].sum()
                 total_actual_kwh = room_energy['Actual_kWh'].sum()
                 total_saved_kwh = room_energy['Saved_kWh'].sum()
-
                 total_actual_gbp = room_energy['Actual_GBP'].sum()
                 total_saved_gbp = room_energy['Saved_GBP'].sum()
                 savings_pct = (total_saved_kwh / total_baseline_kwh * 100) if total_baseline_kwh > 0 else 0.0
 
-                # Estimate annualized £ savings based on distinct workdays in window
                 distinct_days = max(1, workday_df['Timestamp'].dt.date.nunique())
                 annual_saved_gbp = (total_saved_gbp / distinct_days) * 260.0
-                co2_saved_kg = total_saved_kwh * 0.20  # ~0.20 kg CO2e/kWh UK grid factor
+                co2_saved_kg = total_saved_kwh * 0.207  # UK grid emission factor (~0.207 kg CO2e/kWh)
 
-                # Top KPI Cards
+                # Master KPI Cards
                 ek1, ek2, ek3, ek4 = st.columns(4)
-                ek1.markdown(render_smart_card("STANDBY SAVINGS (£)", f"£{total_saved_gbp:,.2f}", "#00e676"), unsafe_allow_html=True)
-                ek2.markdown(render_smart_card("ENERGY SAVED (kWh)", f"{total_saved_kwh:,.1f} kWh", "#00e5ff"), unsafe_allow_html=True)
-                ek3.markdown(render_smart_card("ACTUAL COST (8A–6P)", f"£{total_actual_gbp:,.2f}", "#b388ff"), unsafe_allow_html=True)
+                ek1.markdown(render_smart_card("MASTER SAVINGS (£)", f"£{total_saved_gbp:,.2f}", "#00e676"), unsafe_allow_html=True)
+                ek2.markdown(render_smart_card("SHOWROOM kWh SAVED", f"{total_saved_kwh:,.1f} kWh", "#00e5ff"), unsafe_allow_html=True)
+                ek3.markdown(render_smart_card("CO₂e AVOIDED", f"{co2_saved_kg:,.1f} kg", "#b388ff"), unsafe_allow_html=True)
                 ek4.markdown(render_smart_card("ANNUALIZED SAVINGS", f"£{annual_saved_gbp:,.0f}/yr", "#ffca28"), unsafe_allow_html=True)
+
+                st.divider()
+
+                # FUN CARBON EQUIVALENCY SHOWCASE
+                st.markdown("#### 🌍 FUN CARBON EQUIVALENCY — WHAT HAVE WE SAVED?")
+                CARBON_ITEMS = {
+                    "🥑 Avocados": (0.42, "avocados", "🥑", "That's a serious amount of smashed avo on toast."),
+                    "☕ Oat Milk Flat Whites": (0.35, "flat whites", "☕", "Enough caffeine to power the whole London showroom."),
+                    "🍺 Pints of Pub Beer": (0.50, "pints of beer", "🍺", "Cheers to Neat Auto-Standby!"),
+                    "📱 Smartphone Full Charges": (0.008, "phone charges", "📱", "Keeping your team's phones at 100%."),
+                    "🚗 Petrol Car Miles": (0.27, "miles driven", "🚗", "Miles kept off UK roads."),
+                    "🚄 London–Paris Eurostar Trips": (4.10, "Eurostar trips", "🚄", "Cross-Channel trips saved in carbon."),
+                    "🍔 Cheeseburgers": (2.50, "cheeseburgers", "🍔", "Equivalent carbon footprint saved."),
+                    "🌳 Mature Tree-Days": (0.06, "tree-days", "🌳", "Days of a mature tree absorbing CO₂.")
+                }
+
+                fun_c1, fun_c2 = st.columns([1.1, 1.9])
+                with fun_c1:
+                    chosen_item = st.selectbox("CONVERT SAVED CO₂ INTO:", list(CARBON_ITEMS.keys()), index=0)
+                    kg_per_unit, unit_lbl, emoji_icon, tagline = CARBON_ITEMS[chosen_item]
+                    equiv_count = co2_saved_kg / kg_per_unit if kg_per_unit > 0 else 0.0
+                with fun_c2:
+                    st.markdown(f"""
+                    <div style="background: linear-gradient(135deg, rgba(0, 230, 118, 0.16), rgba(156, 39, 176, 0.22)); backdrop-filter: blur(12px); border: 1px solid rgba(0, 230, 118, 0.4); border-radius: 18px; padding: 22px 28px; display: flex; align-items: center; gap: 22px; box-shadow: 0 10px 30px rgba(0, 230, 118, 0.15);">
+                        <div style="font-size: 3.6rem; line-height: 1;">{emoji_icon}</div>
+                        <div>
+                            <p style="margin:0; font-size: 0.8rem; font-weight: 700; color: #a0a5b5; text-transform: uppercase; letter-spacing: 1.5px;">Showroom Carbon Savings Equivalent</p>
+                            <h2 style="margin: 4px 0; font-size: 2.6rem; font-weight: 900; color: #00e676; text-shadow: 0 0 20px rgba(0,230,118,0.4);">{equiv_count:,.0f} {unit_lbl}</h2>
+                            <p style="margin:0; font-size: 0.9rem; color: #f0f2f6;">{tagline} ({co2_saved_kg:,.1f} kg CO₂e avoided across {len(room_energy)} rooms)</p>
+                        </div>
+                    </div>
+                    """, unsafe_allow_html=True)
+
+                st.divider()
 
                 # Animated Donut + Room Breakdown Chart
                 ed1, ed2 = st.columns([1, 1.4])
                 with ed1:
                     render_animated_donut(
-                        title="8 AM – 6 PM Energy Split (kWh)",
+                        title="Whole Showroom 8A–6P Split (kWh)",
                         labels=["Saved via Auto-Standby", "Actual Energy Used"],
                         values=[round(total_saved_kwh, 1), round(total_actual_kwh, 1)],
                         colors=["#00e676", "#7c4dff"],
@@ -931,8 +976,8 @@ def render_main_dashboard():
                         height=340
                     )
                 with ed2:
-                    st.markdown("#### 💷 STANDBY SAVINGS VS. ACTUAL COST BY ROOM (£)")
-                    st.caption(f"Based on {distinct_days} logged workdays (8 AM – 6 PM) at £{uk_rate_gbp:.2f}/kWh · Est. CO₂ avoided: **{co2_saved_kg:.1f} kg**")
+                    st.markdown("#### 💷 SHOWROOM SAVINGS VS. ACTUAL COST BY ROOM (£)")
+                    st.caption(f"Based on {distinct_days} logged workdays (8 AM – 6 PM) at £{uk_rate_gbp:.2f}/kWh")
                     melt_energy = room_energy.melt(
                         id_vars=['Room'],
                         value_vars=['Actual_GBP', 'Saved_GBP'],
@@ -956,10 +1001,10 @@ def render_main_dashboard():
                     st.altair_chart(e_bar, use_container_width=True)
 
                 st.divider()
-                st.markdown("#### 📋 ROOM-BY-ROOM ENERGY & COST LEDGER (8 AM – 6 PM)")
-                display_ledger = room_energy[['Room', 'Active_Hrs', 'Standby_Hrs', 'Actual_kWh', 'Saved_kWh', 'Actual_GBP', 'Saved_GBP']].copy()
-                display_ledger.columns = ['Room', 'Active Hrs', 'Standby Hrs', 'Actual kWh', 'Saved kWh', 'Actual Cost (£)', 'Saved (£)']
-                for c in ['Active Hrs', 'Standby Hrs', 'Actual kWh', 'Saved kWh']:
+                st.markdown("#### 📋 WHOLE SHOWROOM ENERGY LEDGER (8 AM – 6 PM)")
+                display_ledger = room_energy[['Room', 'Hardware', 'Active_Hrs', 'Standby_Hrs', 'Saved_kWh', 'Actual_GBP', 'Saved_GBP']].copy()
+                display_ledger.columns = ['Room', 'Device Profile', 'Active Hrs', 'Standby Hrs', 'Saved kWh', 'Actual Cost (£)', 'Saved (£)']
+                for c in ['Active Hrs', 'Standby Hrs', 'Saved kWh']:
                     display_ledger[c] = display_ledger[c].round(1)
                 for c in ['Actual Cost (£)', 'Saved (£)']:
                     display_ledger[c] = display_ledger[c].round(2)
