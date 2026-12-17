@@ -2,7 +2,9 @@ import os
 # NUKE THE SEGFAULT: Forces Streamlit to bypass the unstable PyArrow engine entirely
 os.environ["STREAMLIT_DATA_FRAME_SERIALIZATION"] = "legacy"
 
+import json
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import altair as alt
 import requests
@@ -179,7 +181,6 @@ def prepare_analytics_df(raw_df):
     t_df['IsCoreHours'] = (t_df['DayOfWeek'] < 5) & (t_df['Hour'] >= 8) & (t_df['Hour'] < 18)
     t_df['IsAfterHours'] = (t_df['DayOfWeek'] >= 5) | (t_df['Hour'] < 7) | (t_df['Hour'] >= 18)
 
-    # Identify continuous occupied sessions per room
     new_session = (
         (t_df['Room'] != t_df['Room'].shift()) |
         (t_df['IsOccupied'] != t_df['IsOccupied'].shift()) |
@@ -218,6 +219,140 @@ def render_smart_card(label, value, color="#9c27b0"):
         <h2 style="margin:5px 0 0 0; font-size: 2.5rem; font-weight: 900; color: {color}; text-shadow: 0 0 20px {color}40;">{value}</h2>
     </div>
     """
+
+def render_animated_donut(title, labels, values, colors, center_value, center_label, chart_id, height=330):
+    """Renders an animated glassmorphism Chart.js 4.6.3 donut chart with zero extra Python dependencies."""
+    if sum(values) == 0:
+        labels, values, colors = ["No Data"], [1], ["rgba(255,255,255,0.12)"]
+
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;700;900&display=swap" rel="stylesheet">
+        <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js"></script>
+        <style>
+            * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Outfit', sans-serif; }}
+            body {{ background: transparent; overflow: hidden; }}
+            .card {{
+                background: rgba(45, 48, 58, 0.42);
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                border-radius: 18px;
+                padding: 18px 20px 14px 20px;
+                height: {height - 8}px;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+            }}
+            .title {{
+                width: 100%;
+                font-size: 0.9rem;
+                font-weight: 900;
+                color: #ffffff;
+                letter-spacing: 1.5px;
+                text-transform: uppercase;
+                margin-bottom: 8px;
+                text-align: left;
+            }}
+            .chart-wrap {{
+                position: relative;
+                width: 100%;
+                flex: 1;
+                min-height: 0;
+                display: flex;
+                justify-content: center;
+                align-items: center;
+            }}
+            .center-text {{
+                position: absolute;
+                top: 44%;
+                left: 50%;
+                transform: translate(-50%, -50%);
+                text-align: center;
+                pointer-events: none;
+            }}
+            .center-val {{
+                font-size: 2rem;
+                font-weight: 900;
+                color: #ffffff;
+                line-height: 1;
+                text-shadow: 0 0 18px rgba(156, 39, 176, 0.55);
+            }}
+            .center-lbl {{
+                font-size: 0.7rem;
+                font-weight: 700;
+                color: #a0a5b5;
+                text-transform: uppercase;
+                letter-spacing: 1.2px;
+                margin-top: 4px;
+            }}
+        </style>
+    </head>
+    <body>
+        <div class="card">
+            <div class="title">{title}</div>
+            <div class="chart-wrap">
+                <canvas id="{chart_id}"></canvas>
+                <div class="center-text">
+                    <div class="center-val">{center_value}</div>
+                    <div class="center-lbl">{center_label}</div>
+                </div>
+            </div>
+        </div>
+        <script>
+            const ctx = document.getElementById('{chart_id}').getContext('2d');
+            new Chart(ctx, {{
+                type: 'doughnut',
+                data: {{
+                    labels: {json.dumps(labels)},
+                    datasets: [{{
+                        data: {json.dumps(values)},
+                        backgroundColor: {json.dumps(colors)},
+                        borderColor: '#131622',
+                        borderWidth: 3,
+                        hoverOffset: 14,
+                        borderRadius: 6
+                    }}]
+                }},
+                options: {{
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    cutout: '68%',
+                    animation: {{
+                        animateRotate: true,
+                        animateScale: true,
+                        duration: 1400,
+                        easing: 'easeOutQuart'
+                    }},
+                    plugins: {{
+                        legend: {{
+                            position: 'bottom',
+                            labels: {{
+                                color: '#f0f2f6',
+                                padding: 14,
+                                usePointStyle: true,
+                                pointStyle: 'circle',
+                                font: {{ family: 'Outfit', size: 12, weight: '700' }}
+                            }}
+                        }},
+                        tooltip: {{
+                            backgroundColor: 'rgba(14, 17, 23, 0.92)',
+                            titleColor: '#ffffff',
+                            bodyColor: '#e0e0e0',
+                            borderColor: 'rgba(156, 39, 176, 0.6)',
+                            borderWidth: 1,
+                            padding: 10,
+                            cornerRadius: 10
+                        }}
+                    }}
+                }}
+            }});
+        </script>
+    </body>
+    </html>
+    """
+    components.html(html, height=height)
 
 def render_fleet_table(df):
     html = "<style>"
@@ -366,6 +501,36 @@ def render_main_dashboard():
             h1.markdown(render_smart_card("TOTAL PEOPLE IN SHOWROOM", f"{total_people} 👥"), unsafe_allow_html=True)
             h2.markdown(render_smart_card("ROOMS CURRENTLY AVAILABLE", f"{rooms_available} 🟢"), unsafe_allow_html=True)
             h3.markdown(render_smart_card("BUILDING AIR QUALITY (VOC)", f"{avg_voc:.0f} 🌬️", b_voc_color), unsafe_allow_html=True)
+
+            # Animated Donut Showcase (Live Fleet)
+            d1, d2 = st.columns(2)
+            with d1:
+                avail_cnt = int((latest['Live Status'] == "🟢 AVAILABLE").sum())
+                occ_cnt = int(latest['Live Status'].str.contains("OCCUPIED").sum())
+                use_cnt = int((latest['Live Status'] == "🔴 IN USE").sum())
+                render_animated_donut(
+                    title="Live Room Availability",
+                    labels=["Available", "Occupied", "In Use"],
+                    values=[avail_cnt, occ_cnt, use_cnt],
+                    colors=["#00e676", "#ffca28", "#ff4b4b"],
+                    center_value=str(len(latest)),
+                    center_label="Total Rooms",
+                    chart_id="fleet_status_donut"
+                )
+            with d2:
+                voc_series = latest['VOC Index'].dropna()
+                opt_cnt = int((voc_series <= 150).sum())
+                fair_cnt = int(((voc_series > 150) & (voc_series <= 250)).sum())
+                high_cnt = int((voc_series > 250).sum())
+                render_animated_donut(
+                    title="Live Air Quality Health (VOC)",
+                    labels=["Optimal (≤150)", "Fair (151–250)", "High (>250)"],
+                    values=[opt_cnt, fair_cnt, high_cnt],
+                    colors=["#7c4dff", "#ffca28", "#ff4b4b"],
+                    center_value=f"{avg_voc:.0f}" if pd.notna(avg_voc) else "-",
+                    center_label="Avg VOC",
+                    chart_id="fleet_voc_donut"
+                )
             
             st.divider()
             st.subheader("LIVE FLEET STATUS")
@@ -486,6 +651,40 @@ def render_main_dashboard():
                 k3.markdown(render_smart_card("SOLO-CALL SHARE (1 👤)", f"{solo_pct:.0f}%", "#ffca28" if solo_pct > 50 else "#b388ff"), unsafe_allow_html=True)
                 k4.markdown(render_smart_card("AFTER-HRS LIGHT WASTE", f"{after_hrs_waste:.0f} hrs", "#ff4b4b" if after_hrs_waste > 50 else "#00e676"), unsafe_allow_html=True)
 
+                # Animated Donut Showcase (Historical Trends)
+                if not occ_df.empty:
+                    td1, td2 = st.columns(2)
+                    with td1:
+                        room_share = occ_df.groupby('Room')['dt_hours'].sum().sort_values(ascending=False)
+                        palette = ["#9c27b0", "#00e5ff", "#e040fb", "#7c4dff", "#ffca28", "#00e676", "#ff4b4b"]
+                        render_animated_donut(
+                            title="Occupied Hours Share by Room",
+                            labels=room_share.index.tolist(),
+                            values=[round(v, 1) for v in room_share.values.tolist()],
+                            colors=[palette[i % len(palette)] for i in range(len(room_share))],
+                            center_value=f"{total_occ_hrs:.0f}h",
+                            center_label="Occupied Hrs",
+                            chart_id="trends_room_share_donut"
+                        )
+                    with td2:
+                        def _bucket_lbl(p):
+                            if p <= 1: return "1 Person"
+                            elif p == 2: return "2 People"
+                            elif p <= 5: return "3–5 People"
+                            else: return "6+ People"
+                        occ_df['Group Size'] = occ_df['People'].apply(_bucket_lbl)
+                        b_order = ["1 Person", "2 People", "3–5 People", "6+ People"]
+                        b_series = occ_df.groupby('Group Size')['dt_hours'].sum().reindex(b_order, fill_value=0)
+                        render_animated_donut(
+                            title="Showroom Group Size Mix",
+                            labels=b_order,
+                            values=[round(v, 1) for v in b_series.values.tolist()],
+                            colors=["#ffca28", "#b388ff", "#7c4dff", "#00e5ff"],
+                            center_value=f"{solo_pct:.0f}%",
+                            center_label="Solo Calls",
+                            chart_id="trends_group_size_donut"
+                        )
+
                 st.divider()
 
                 # 2. Day-of-Week Profile & Month-over-Month Trajectory
@@ -539,13 +738,6 @@ def render_main_dashboard():
                     st.markdown("#### 🪑 ROOM RIGHT-SIZING (HEADCOUNT BUCKETS)")
                     st.caption("Share of occupied time by group size — exposes large rooms tied up by solo calls.")
                     if not occ_df.empty:
-                        def bucket_people(p):
-                            if p <= 1: return "1 Person"
-                            elif p == 2: return "2 People"
-                            elif p <= 5: return "3–5 People"
-                            else: return "6+ People"
-
-                        occ_df['Group Size'] = occ_df['People'].apply(bucket_people)
                         rs_df = occ_df.groupby(['Room', 'Group Size'])['dt_hours'].sum().reset_index()
                         room_totals = rs_df.groupby('Room')['dt_hours'].transform('sum')
                         rs_df['Share %'] = (rs_df['dt_hours'] / room_totals * 100).round(1)
