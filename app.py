@@ -161,6 +161,34 @@ def load_data(url):
     df['Status'] = df['Status'].fillna('available').astype(str).str.strip().str.lower()
     return df.dropna(subset=['Timestamp']).sort_values('Timestamp')
 
+@st.cache_data(ttl=300)
+def prepare_analytics_df(raw_df):
+    """Enriches historical data with safe sampling intervals, core-hour flags, and session IDs."""
+    t_df = raw_df.sort_values(['Room', 'Timestamp']).copy()
+    dt = t_df.groupby('Room')['Timestamp'].diff().dt.total_seconds() / 3600.0
+    pos_dt = dt[dt > 0]
+    median_dt = float(pos_dt.median()) if not pos_dt.empty else 0.25
+    max_gap = min(1.0, max(0.5, median_dt * 3))
+    t_df['dt_hours'] = dt.where((dt > 0) & (dt <= max_gap), median_dt).fillna(median_dt)
+
+    t_df['IsOccupied'] = t_df['People'].fillna(0) > 0
+    t_df['DayOfWeek'] = t_df['Timestamp'].dt.dayofweek
+    t_df['DayName'] = t_df['Timestamp'].dt.day_name()
+    t_df['Hour'] = t_df['Timestamp'].dt.hour
+    t_df['Month'] = t_df['Timestamp'].dt.to_period('M').astype(str)
+    t_df['IsCoreHours'] = (t_df['DayOfWeek'] < 5) & (t_df['Hour'] >= 8) & (t_df['Hour'] < 18)
+    t_df['IsAfterHours'] = (t_df['DayOfWeek'] >= 5) | (t_df['Hour'] < 7) | (t_df['Hour'] >= 18)
+
+    # Identify continuous occupied sessions per room
+    new_session = (
+        (t_df['Room'] != t_df['Room'].shift()) |
+        (t_df['IsOccupied'] != t_df['IsOccupied'].shift()) |
+        (dt.isna()) |
+        (dt > max_gap)
+    )
+    t_df['SessionID'] = new_session.cumsum()
+    return t_df
+
 @st.cache_data(ttl=900) 
 def get_live_weather():
     try:
@@ -319,8 +347,14 @@ def render_main_dashboard():
     df = global_df
     
     if not df.empty:
-        tab1, tab2, tab3 = st.tabs(["🌐 FLEET OVERVIEW", "🔍 ROOM DEEP DIVE", "🤖 AI ASSISTANT"])
+        tab1, tab2, tab3, tab4 = st.tabs([
+            "🌐 FLEET OVERVIEW",
+            "🔍 ROOM DEEP DIVE",
+            "📈 6-MONTH TRENDS",
+            "🤖 AI ASSISTANT"
+        ])
 
+        # --- TAB 1: FLEET OVERVIEW ---
         with tab1:
             latest = df.sort_values('Timestamp', ascending=False).drop_duplicates('Room').copy()
             latest['Live Status'] = latest.apply(get_smart_status, axis=1)
@@ -337,6 +371,7 @@ def render_main_dashboard():
             st.subheader("LIVE FLEET STATUS")
             st.markdown(render_fleet_table(latest), unsafe_allow_html=True)
 
+        # --- TAB 2: ROOM DEEP DIVE ---
         with tab2:
             all_rooms = sorted(df['Room'].unique())
             if st.session_state.kiosk_idx >= len(all_rooms): st.session_state.kiosk_idx = 0
@@ -405,7 +440,206 @@ def render_main_dashboard():
 
             else: st.warning("Select a valid date range to see room data.")
 
+        # --- TAB 3: 6-MONTH TRENDS & WORKPLACE ANALYTICS ---
         with tab3:
+            t_df = prepare_analytics_df(df)
+
+            tf_col1, tf_col2 = st.columns([2, 1])
+            with tf_col1:
+                timeframe = st.selectbox(
+                    "ANALYSIS WINDOW:",
+                    ["All Available History", "Last 6 Months", "Last 3 Months", "Last 30 Days"],
+                    index=0
+                )
+            with tf_col2:
+                lux_threshold = st.slider("LIGHTS-ON THRESHOLD (LUX):", min_value=10, max_value=200, value=50, step=10)
+
+            max_ts = t_df['Timestamp'].max()
+            if timeframe == "Last 6 Months":
+                t_df = t_df[t_df['Timestamp'] >= max_ts - pd.Timedelta(days=180)]
+            elif timeframe == "Last 3 Months":
+                t_df = t_df[t_df['Timestamp'] >= max_ts - pd.Timedelta(days=90)]
+            elif timeframe == "Last 30 Days":
+                t_df = t_df[t_df['Timestamp'] >= max_ts - pd.Timedelta(days=30)]
+
+            if not t_df.empty:
+                # 1. Core KPIs
+                core_df = t_df[t_df['IsCoreHours']]
+                core_total_hrs = core_df['dt_hours'].sum()
+                core_occ_hrs = core_df.loc[core_df['IsOccupied'], 'dt_hours'].sum()
+                true_util_pct = (core_occ_hrs / core_total_hrs * 100) if core_total_hrs > 0 else 0.0
+
+                occ_df = t_df[t_df['IsOccupied']].copy()
+                sessions = occ_df.groupby(['Room', 'SessionID'])['dt_hours'].sum() * 60.0
+                avg_dwell_mins = float(sessions.mean()) if not sessions.empty else 0.0
+
+                solo_hrs = occ_df.loc[occ_df['People'] == 1, 'dt_hours'].sum()
+                total_occ_hrs = occ_df['dt_hours'].sum()
+                solo_pct = (solo_hrs / total_occ_hrs * 100) if total_occ_hrs > 0 else 0.0
+
+                waste_mask = (~t_df['IsOccupied']) & (t_df['Light'] >= lux_threshold) & (t_df['IsAfterHours'])
+                after_hrs_waste = t_df.loc[waste_mask, 'dt_hours'].sum()
+
+                k1, k2, k3, k4 = st.columns(4)
+                k1.markdown(render_smart_card("CORE UTILIZATION (8A-6P)", f"{true_util_pct:.1f}%", "#9c27b0"), unsafe_allow_html=True)
+                k2.markdown(render_smart_card("AVG SESSION LENGTH", f"{avg_dwell_mins:.0f} min", "#00e5ff"), unsafe_allow_html=True)
+                k3.markdown(render_smart_card("SOLO-CALL SHARE (1 👤)", f"{solo_pct:.0f}%", "#ffca28" if solo_pct > 50 else "#b388ff"), unsafe_allow_html=True)
+                k4.markdown(render_smart_card("AFTER-HRS LIGHT WASTE", f"{after_hrs_waste:.0f} hrs", "#ff4b4b" if after_hrs_waste > 50 else "#00e676"), unsafe_allow_html=True)
+
+                st.divider()
+
+                # 2. Day-of-Week Profile & Month-over-Month Trajectory
+                tr1_1, tr1_2 = st.columns(2)
+                with tr1_1:
+                    st.markdown("#### 📅 HYBRID DAY-OF-WEEK PROFILE (MON–FRI)")
+                    st.caption("Core business hours (8 AM – 6 PM) utilization % by weekday.")
+                    if not core_df.empty:
+                        dow_stats = core_df.groupby('DayName').apply(
+                            lambda g: (g.loc[g['IsOccupied'], 'dt_hours'].sum() / g['dt_hours'].sum() * 100) if g['dt_hours'].sum() > 0 else 0.0
+                        ).reset_index(name='Utilization %')
+                        dow_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']
+                        dow_chart = alt.Chart(dow_stats).mark_bar(cornerRadiusTopLeft=8, cornerRadiusTopRight=8, color='#9c27b0').encode(
+                            x=alt.X('DayName:O', sort=dow_order, title='', axis=alt.Axis(labelColor='#a0a5b5', labelAngle=0)),
+                            y=alt.Y('Utilization %:Q', title='Utilization %', axis=alt.Axis(gridColor='rgba(255,255,255,0.05)', labelColor='#a0a5b5')),
+                            tooltip=['DayName', alt.Tooltip('Utilization %:Q', format='.1f')]
+                        ).properties(height=260).configure_view(strokeWidth=0).configure_axis(domain=False)
+                        st.altair_chart(dow_chart, use_container_width=True)
+                    else:
+                        st.info("No core-hours weekday data in this window.")
+
+                with tr1_2:
+                    st.markdown("#### 📈 MONTH-OVER-MONTH OCCUPIED HOURS")
+                    st.caption("Total showroom occupied hours across all rooms each month.")
+                    if not occ_df.empty:
+                        mom_stats = occ_df.groupby('Month')['dt_hours'].sum().reset_index(name='Occupied Hours')
+                        mom_base = alt.Chart(mom_stats).encode(
+                            x=alt.X('Month:O', title='', axis=alt.Axis(labelColor='#a0a5b5', labelAngle=-25)),
+                            y=alt.Y('Occupied Hours:Q', title='Hours', axis=alt.Axis(gridColor='rgba(255,255,255,0.05)', labelColor='#a0a5b5')),
+                            tooltip=['Month', alt.Tooltip('Occupied Hours:Q', format='.1f')]
+                        )
+                        mom_chart = (
+                            mom_base.mark_area(
+                                opacity=0.3,
+                                color=alt.Gradient(
+                                    gradient='linear',
+                                    stops=[alt.GradientStop(color='#00e5ff', offset=0), alt.GradientStop(color='rgba(0,0,0,0)', offset=1)],
+                                    x1=1, x2=1, y1=1, y2=0
+                                )
+                            ) + mom_base.mark_line(color='#00e5ff', strokeWidth=3, point=alt.OverlayMarkDef(color='#00e5ff', size=60))
+                        ).properties(height=260).configure_view(strokeWidth=0).configure_axis(domain=False)
+                        st.altair_chart(mom_chart, use_container_width=True)
+                    else:
+                        st.info("No occupancy recorded in this window.")
+
+                st.divider()
+
+                # 3. Room Right-Sizing & Average Session Length (Dwell Time)
+                tr2_1, tr2_2 = st.columns(2)
+                with tr2_1:
+                    st.markdown("#### 🪑 ROOM RIGHT-SIZING (HEADCOUNT BUCKETS)")
+                    st.caption("Share of occupied time by group size — exposes large rooms tied up by solo calls.")
+                    if not occ_df.empty:
+                        def bucket_people(p):
+                            if p <= 1: return "1 Person"
+                            elif p == 2: return "2 People"
+                            elif p <= 5: return "3–5 People"
+                            else: return "6+ People"
+
+                        occ_df['Group Size'] = occ_df['People'].apply(bucket_people)
+                        rs_df = occ_df.groupby(['Room', 'Group Size'])['dt_hours'].sum().reset_index()
+                        room_totals = rs_df.groupby('Room')['dt_hours'].transform('sum')
+                        rs_df['Share %'] = (rs_df['dt_hours'] / room_totals * 100).round(1)
+
+                        bucket_order = ["1 Person", "2 People", "3–5 People", "6+ People"]
+                        bucket_colors = ["#ffca28", "#b388ff", "#7c4dff", "#00e5ff"]
+
+                        rs_chart = alt.Chart(rs_df).mark_bar(cornerRadius=4).encode(
+                            y=alt.Y('Room:O', title='', axis=alt.Axis(labelColor='#f0f2f6')),
+                            x=alt.X('Share %:Q', stack='normalize', title='Share of Occupied Time', axis=alt.Axis(format='%', gridColor='rgba(255,255,255,0.05)', labelColor='#a0a5b5')),
+                            color=alt.Color('Group Size:N', sort=bucket_order, scale=alt.Scale(domain=bucket_order, range=bucket_colors), legend=alt.Legend(orient='bottom', labelColor='#f0f2f6', titleColor='#a0a5b5')),
+                            order=alt.Order('Group Size:N', sort='ascending'),
+                            tooltip=['Room', 'Group Size', alt.Tooltip('Share %:Q', format='.1f', title='Share (%)'), alt.Tooltip('dt_hours:Q', format='.1f', title='Hours')]
+                        ).properties(height=280).configure_view(strokeWidth=0).configure_axis(domain=False)
+                        st.altair_chart(rs_chart, use_container_width=True)
+                    else:
+                        st.info("No occupancy data available for right-sizing.")
+
+                with tr2_2:
+                    st.markdown("#### ⏱️ AVERAGE SESSION LENGTH (DWELL TIME)")
+                    st.caption("Average duration (minutes) of continuous occupied sessions per room.")
+                    if not sessions.empty:
+                        dwell_df = sessions.reset_index().groupby('Room')['dt_hours'].mean().reset_index(name='Avg Minutes')
+                        dwell_chart = alt.Chart(dwell_df).mark_bar(cornerRadiusTopRight=8, cornerRadiusBottomRight=8, color='#e040fb').encode(
+                            y=alt.Y('Room:O', sort='-x', title='', axis=alt.Axis(labelColor='#f0f2f6')),
+                            x=alt.X('Avg Minutes:Q', title='Average Session (Minutes)', axis=alt.Axis(gridColor='rgba(255,255,255,0.05)', labelColor='#a0a5b5')),
+                            tooltip=['Room', alt.Tooltip('Avg Minutes:Q', format='.1f', title='Avg Mins')]
+                        ).properties(height=280).configure_view(strokeWidth=0).configure_axis(domain=False)
+                        st.altair_chart(dwell_chart, use_container_width=True)
+                    else:
+                        st.info("Not enough session data to calculate dwell time.")
+
+                st.divider()
+
+                # 4. Energy Waste Detector & Occupancy vs. VOC Impact
+                tr3_1, tr3_2 = st.columns(2)
+                with tr3_1:
+                    st.markdown("#### 💡 ENERGY WASTE DETECTOR (EMPTY ROOMS)")
+                    include_daytime = st.checkbox("Include daytime empty rooms (may include sunlight)", value=False)
+                    if include_daytime:
+                        ew_mask = (~t_df['IsOccupied']) & (t_df['Light'] >= lux_threshold)
+                        st.caption(f"All empty-room hours where Light ≥ {lux_threshold} lux.")
+                    else:
+                        ew_mask = (~t_df['IsOccupied']) & (t_df['Light'] >= lux_threshold) & (t_df['IsAfterHours'])
+                        st.caption(f"After-hours (6 PM–7 AM) & weekend empty-room hours where Light ≥ {lux_threshold} lux.")
+
+                    ew_df = t_df.loc[ew_mask].groupby('Room')['dt_hours'].sum().reset_index(name='Wasted Hours')
+                    if not ew_df.empty:
+                        ew_chart = alt.Chart(ew_df).mark_bar(cornerRadiusTopRight=8, cornerRadiusBottomRight=8, color='#ffca28').encode(
+                            y=alt.Y('Room:O', sort='-x', title='', axis=alt.Axis(labelColor='#f0f2f6')),
+                            x=alt.X('Wasted Hours:Q', title='Empty-Room Hours with Lights On', axis=alt.Axis(gridColor='rgba(255,255,255,0.05)', labelColor='#a0a5b5')),
+                            tooltip=['Room', alt.Tooltip('Wasted Hours:Q', format='.1f')]
+                        ).properties(height=260).configure_view(strokeWidth=0).configure_axis(domain=False)
+                        st.altair_chart(ew_chart, use_container_width=True)
+                    else:
+                        st.success("🟢 Zero empty-room lighting waste detected under current threshold!")
+
+                with tr3_2:
+                    st.markdown("#### 🌬️ OCCUPANCY VS. AIR QUALITY (VOC)")
+                    voc_room_choice = st.selectbox("FILTER VOC IMPACT BY ROOM:", ["All Rooms"] + sorted(t_df['Room'].unique().tolist()))
+                    voc_src = t_df if voc_room_choice == "All Rooms" else t_df[t_df['Room'] == voc_room_choice]
+                    voc_src = voc_src.dropna(subset=['People', 'VOC Index']).copy()
+                    if not voc_src.empty:
+                        voc_src['Headcount'] = voc_src['People'].clip(upper=6).astype(int).apply(lambda x: "6+" if x >= 6 else str(x))
+                        hc_order = ["0", "1", "2", "3", "4", "5", "6+"]
+                        voc_impact = voc_src.groupby('Headcount').agg(
+                            Avg_VOC=('VOC Index', 'mean'),
+                            Avg_Temp=('Temperature', 'mean'),
+                            Samples=('VOC Index', 'count')
+                        ).reset_index()
+
+                        voc_chart = alt.Chart(voc_impact).mark_bar(cornerRadiusTopLeft=8, cornerRadiusTopRight=8).encode(
+                            x=alt.X('Headcount:O', sort=hc_order, title='People in Room', axis=alt.Axis(labelColor='#a0a5b5', labelAngle=0)),
+                            y=alt.Y('Avg_VOC:Q', title='Average VOC Index', axis=alt.Axis(gridColor='rgba(255,255,255,0.05)', labelColor='#a0a5b5')),
+                            color=alt.condition(
+                                alt.datum.Avg_VOC > 250,
+                                alt.value('#ff4b4b'),
+                                alt.condition(alt.datum.Avg_VOC > 150, alt.value('#ffca28'), alt.value('#7c4dff'))
+                            ),
+                            tooltip=[
+                                alt.Tooltip('Headcount:O', title='People'),
+                                alt.Tooltip('Avg_VOC:Q', format='.0f', title='Avg VOC'),
+                                alt.Tooltip('Avg_Temp:Q', format='.1f', title='Avg Temp (°C)'),
+                                alt.Tooltip('Samples:Q', title='Readings')
+                            ]
+                        ).properties(height=260).configure_view(strokeWidth=0).configure_axis(domain=False)
+                        st.altair_chart(voc_chart, use_container_width=True)
+                    else:
+                        st.info("No VOC/occupancy paired data available for this selection.")
+            else:
+                st.warning("No data available for the selected analysis window.")
+
+        # --- TAB 4: AI ASSISTANT ---
+        with tab4:
             st.markdown("### 💬 Chat with the Showroom")
             st.caption("Ask me about room utilization, air quality, or live availability.")
             
