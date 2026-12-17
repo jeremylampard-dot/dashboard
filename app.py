@@ -617,14 +617,14 @@ def render_main_dashboard():
                             Samples=('VOC Index', 'count')
                         ).reset_index()
 
+                        voc_impact['VOC_Color'] = voc_impact['Avg_VOC'].apply(
+                            lambda v: '#ff4b4b' if v > 250 else ('#ffca28' if v > 150 else '#7c4dff')
+                        )
+
                         voc_chart = alt.Chart(voc_impact).mark_bar(cornerRadiusTopLeft=8, cornerRadiusTopRight=8).encode(
                             x=alt.X('Headcount:O', sort=hc_order, title='People in Room', axis=alt.Axis(labelColor='#a0a5b5', labelAngle=0)),
                             y=alt.Y('Avg_VOC:Q', title='Average VOC Index', axis=alt.Axis(gridColor='rgba(255,255,255,0.05)', labelColor='#a0a5b5')),
-                            color=alt.condition(
-                                alt.datum.Avg_VOC > 250,
-                                alt.value('#ff4b4b'),
-                                alt.condition(alt.datum.Avg_VOC > 150, alt.value('#ffca28'), alt.value('#7c4dff'))
-                            ),
+                            color=alt.Color('VOC_Color:N', scale=None),
                             tooltip=[
                                 alt.Tooltip('Headcount:O', title='People'),
                                 alt.Tooltip('Avg_VOC:Q', format='.0f', title='Avg VOC'),
